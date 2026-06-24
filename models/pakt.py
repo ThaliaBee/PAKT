@@ -40,16 +40,14 @@ class PAKT(nn.Module):
         self.separate_qr = separate_qr
 
         if self.num_questions > 0:
-            self.difficult_param = nn.Embedding(self.num_questions+1, embedding_size) # 题目难度
-            self.q_embed_diff = nn.Embedding(self.num_skills+1, embedding_size) # question emb, 总结了包含当前question（concept）的problems（questions）的变化
-            self.qa_embed_diff = nn.Embedding(2 * self.num_skills + 1, embedding_size) # interaction emb, 同上
-        # num_skills+1 ,embedding_size
+            self.difficult_param = nn.Embedding(self.num_questions+1, embedding_size)
+            self.q_embed_diff = nn.Embedding(self.num_skills+1, embedding_size)
+            self.qa_embed_diff = nn.Embedding(2 * self.num_skills + 1, embedding_size)
         self.q_embed = nn.Embedding(self.num_skills, embedding_size)
         if self.separate_qr: 
                 self.qa_embed = nn.Embedding(2*self.num_skills+1, embedding_size)
-        else: # false default
+        else: 
             self.qa_embed = nn.Embedding(3, embedding_size)
-        # Architecture Object. It contains stack of attention block
         self.model = Architecture(num_skills=num_skills, num_blocks=num_blocks, n_heads=num_attn_heads, dropout=dropout,
                                     embedding_size=embedding_size, d_feature=embedding_size / num_attn_heads, d_ff=d_ff,  kq_same=self.kq_same, seq_len=seq_len)
         self.ffn = FeedForward(d_model=embedding_size, inner_size=embedding_size*2, dropout=dropout)
@@ -79,7 +77,6 @@ class PAKT(nn.Module):
 
         self.reset()
 
-    # Reset parameters初始化参数
     def reset(self):
         for name, p in self.named_parameters():
             if 'alpha' in name.lower():
@@ -87,24 +84,20 @@ class PAKT(nn.Module):
             if p.size(0) == self.num_questions+1 and self.num_questions > 0:
                 torch.nn.init.constant_(p, 0.)
 
-    # q_embed, qa_embed，题目特征嵌入和题目交互嵌入，基础
     def base_emb(self, q_data, target):
         q_embed_data = self.q_embed(q_data)  # BS, seqlen,  embedding_size# c_ct
         if self.separate_qr:
             qa_data = q_data + self.num_skills * target
             qa_embed_data = self.qa_embed(qa_data)
         else:
-            # BS, seqlen, embedding_size # c_ct+ g_rt =e_(ct,rt)
             qa_embed_data = self.qa_embed(target)+q_embed_data
             
         return q_embed_data, qa_embed_data
 
-    # 增加了题目变化和题目难度的rasch嵌入
     def rasch_emb(self, q_data, pid_data, target):
-        # Batch First
         q_embed_data, qa_embed_data = self.base_emb(q_data, target)
         if self.num_questions > 0: # have problem id
-            q_embed_diff_data = self.q_embed_diff(q_data)  # d_ct 总结了包含当前question（concept）的problems（questions）的变化（知识点对应题型是否题型多变）
+            q_embed_diff_data = self.q_embed_diff(q_data)  
             pid_embed_data = self.difficult_param(pid_data)  # uq 当前problem的难度
             q_embed_data = q_embed_data + pid_embed_data * \
                 q_embed_diff_data  # uq *d_ct + c_ct # question encoder
@@ -125,12 +118,10 @@ class PAKT(nn.Module):
         q_seq = feed_dict['questions']
         s_seq = feed_dict['skills']
         r_seq = feed_dict['responses']
-        counter_attention_mask, _ = feed_dict['attention_mask']  # 猜测/失误掩码，因果掩码
+        counter_attention_mask, _ = feed_dict['attention_mask'] 
         ability_mask = feed_dict['ability_mask']
 
-        masked_r = r_seq * (r_seq > -1).long()  # 提取作答正确有效序列
-        # ======================能力======================
-        # 计算嵌入（正负样本）
+        masked_r = r_seq * (r_seq > -1).long() 
 
         pos_q_embed_data, pos_qa_embed_data, _ = self.rasch_emb(ability_mask * masked_r * s_seq, ability_mask * masked_r * q_seq, 2 - ability_mask * masked_r)
         neg_q_embed_data, neg_qa_embed_data, _ = self.rasch_emb(ability_mask * (1-masked_r) * s_seq, ability_mask * (1-masked_r) * q_seq, 2 * ability_mask * masked_r)
@@ -139,24 +130,18 @@ class PAKT(nn.Module):
         y1, y2, y = pos_qa_embed_data, neg_qa_embed_data, qa_embed_data
         x1 = q_embed_data
 
-        # 保证正负样本的差异性
         distance = F.pairwise_distance(y1.view(y1.size(0), -1), y2.view(y2.size(0), -1))
         reg_loss1 = torch.mean(distance) * 0.001
 
-        # x1 = self.model(x1, y)  # 提取知识状态（Architecture）
         x1 = self.base_extractor(mask=0, query=x1, key=y, values=y)
         x1 = self.higher_extractor1(mask=0, query=x1, key=y, values=y)
         
-        y1, y2 = self.ffn(y1), self.ffn(y2)  # 正负样本前馈网络处理
-        
+        y1, y2 = self.ffn(y1), self.ffn(y2)  
+        y1, y2 = self.dual_attention(x1, x1, y1, y2, counter_attention_mask)  
 
-        y1, y2 = self.dual_attention(x1, x1, y1, y2, counter_attention_mask)  # 内嵌了矛盾注意力机制的Transformer层
+        x1 = x1 - (y1 + y2)  
+        x1 = x1 - pid_embed_data  
 
-        x1 = x1 - (y1 + y2)  # 从知识状态中去除矛盾因素的影响
-        x1 = x1 - pid_embed_data  # 调整偏见的影响
-
-        # =====================掌握======================
-        # 计算嵌入（正负样本）
         pos_q_embed_data, pos_qa_embed_data, _ = self.rasch_emb((1 - ability_mask) * masked_r * s_seq, (1 - ability_mask) * masked_r * q_seq, 2 - (1 - ability_mask) * masked_r)
         neg_q_embed_data, neg_qa_embed_data, _ = self.rasch_emb((1 - ability_mask) * (1 - masked_r) * s_seq, (1 - ability_mask) * (1 - masked_r) * q_seq,
                                                                 2 * (1 - ability_mask) * masked_r)
@@ -165,53 +150,44 @@ class PAKT(nn.Module):
         y3, y4, y = pos_qa_embed_data, neg_qa_embed_data, qa_embed_data
         x2 = q_embed_data
 
-        # 保证正负样本的差异性
         distance = F.pairwise_distance(y3.view(y3.size(0), -1), y4.view(y4.size(0), -1))
         reg_loss2 = torch.mean(distance) * 0.001
 
-        # x2 = self.model(x2, y)  # 提取知识状态（Architecture）
+        # x2 = self.model(x2, y) 
         x2 = self.base_extractor(mask=0, query=x2, key=y, values=y)
         x2 = self.higher_extractor2(mask=0, query=x2, key=y, values=y)
 
-        y3, y4 = self.ffn(y3), self.ffn(y4)  # 正负样本前馈网络处理
+        y3, y4 = self.ffn(y3), self.ffn(y4)
 
-        y3, y4 = self.dual_attention(x2, x2, y3, y4, counter_attention_mask)  # 应用矛盾注意力机制
-        # x2 = 仅问题信息，y3 = 正确的作答交互，y4 = 错误的作答交互
+        y3, y4 = self.dual_attention(x2, x2, y3, y4, counter_attention_mask) 
 
-        x2 = x2 - (y3 + y4)  # 从知识状态中去除矛盾因素的影响
-        x2 = x2 - pid_embed_data  # 调整偏见的影响
-        # =====================完整序列学习======================
-        pos_q_embed_data, pos_qa_embed_data, _ = self.rasch_emb(masked_r * s_seq, masked_r * q_seq, 2 - masked_r)
-        neg_q_embed_data, neg_qa_embed_data, _ = self.rasch_emb((1-masked_r) * s_seq, (1-masked_r) * q_seq, 2 * masked_r)
+        x2 = x2 - (y3 + y4)  
+        x2 = x2 - pid_embed_data  
+        _, pos_qa_embed_data, _ = self.rasch_emb(masked_r * s_seq, masked_r * q_seq, 2 - masked_r)
+        _, neg_qa_embed_data, _ = self.rasch_emb((1-masked_r) * s_seq, (1-masked_r) * q_seq, 2 * masked_r)
         q_embed_data, qa_embed_data, pid_embed_data = self.rasch_emb(s_seq, q_seq, masked_r)
 
         y5, y6, y = pos_qa_embed_data, neg_qa_embed_data, qa_embed_data
         x3 = q_embed_data
 
-        # 保证正负样本的差异性
         distance = F.pairwise_distance(y5.view(y5.size(0), -1), y6.view(y6.size(0), -1))
-        reg_loss3 = torch.mean(distance) * 0.001
 
-        # x3 = self.model(x3, y)  # 提取知识状态（Architecture）
         x3 = self.base_extractor(mask=0, query=x3, key=y, values=y)
         x3 = self.higher_extractor3(mask=0, query=x3, key=y, values=y)
-        # x = 从全序列提取的知识状态
-        
-        y5, y6 = self.ffn(y5), self.ffn(y6)  # 正负样本前馈网络处理
 
-        y5, y6 = self.dual_attention(x3, x3, y5, y6, counter_attention_mask)  # 应用矛盾注意力机制
+        y5, y6 = self.ffn(y5), self.ffn(y6) 
 
-        x3 = x3 - (y5 + y6)  # 从知识状态中去除矛盾因素的影响
-        x3 = x3 - pid_embed_data  # 调整偏见的影响
+        y5, y6 = self.dual_attention(x3, x3, y5, y6, counter_attention_mask)  
+
+        x3 = x3 - (y5 + y6)  
+        x3 = x3 - pid_embed_data  
         
         reg_loss = reg_loss1
-        # =======================合并=======================
-        x_alpha = alpha * x1 + (1 - alpha) * x2  # alpha更改
-        # 加个线性层（以及激活函数）
+        x_alpha = alpha * x1 + (1 - alpha) * x2  
         x_alpha = self.ffn_ap(x_alpha)
-        x = torch.cat([x_alpha, x3, x2 - x1, q_embed_data], dim=-1)  # 加上概念特征
-        output = self.out(x).squeeze(-1)  # MLP处理
-        m1 = nn.Sigmoid()  # 概率预测
+        x = torch.cat([x_alpha, x3, x2 - x1, q_embed_data], dim=-1)  
+        output = self.out(x).squeeze(-1)  
+        m1 = nn.Sigmoid()  
         preds = m1(output)
         if self.training:
             out_dict = {
@@ -227,19 +203,19 @@ class PAKT(nn.Module):
         return out_dict
     
     def loss(self, feed_dict, out_dict):
-        pred = out_dict["pred"]  # 形状: [batch_size, seq_len-1]
-        true = out_dict["true"]  # 形状: [batch_size, seq_len-1]
+        pred = out_dict["pred"]  
+        true = out_dict["true"]  
         _, mask = feed_dict['attention_mask']
         mask = mask[:, 1:].bool()
-        pred_valid = torch.masked_select(pred, mask)  # 形状: [num_valid_samples]
-        true_valid = torch.masked_select(true, mask)  # 形状: [num_valid_samples]
+        pred_valid = torch.masked_select(pred, mask) 
+        true_valid = torch.masked_select(true, mask) 
         bce_loss = self.loss_fn(pred_valid, true_valid)
         reg_loss = out_dict["reg_loss"]
         if reg_loss.dim() > 0:  # 如果reg_loss是多维的，取均值，适应多GPU训练
             reg_loss = reg_loss.mean()
         total_loss = bce_loss + reg_loss
-        valid_count = mask.sum().item()  # 有效样本数量
-        correct_count = true_valid.sum().item()  # 正确回答数量
+        valid_count = mask.sum().item()  
+        correct_count = true_valid.sum().item()  
         return total_loss, valid_count, correct_count
 
 
@@ -253,7 +229,6 @@ class DualAttention(nn.Module):
         self.dropout = nn.Dropout(p = dropout)
 
     def forward(self, q, k, v1, v2, counter_attention_mask):
-        # q和k都是仅问题信息，v1是正确交互，v2是错误交互
         batch_size = q.size(0)
         src_mask = create_mask(q, 0)
         q = q.view(batch_size, -1, self.n_heads, self.n_feature)
@@ -264,16 +239,12 @@ class DualAttention(nn.Module):
         k = k.transpose(1, 2)
         v1 = v1.transpose(1, 2)
         v2 = v2.transpose(1, 2)
-        # 将矛盾的地方权重降到最低
-        output_v1, output_v2, attn_weight = contradictory_attention( q, k, v1, v2, src_mask, self.dropout, counter_attention_mask)
+        output_v1, output_v2, _ = contradictory_attention( q, k, v1, v2, src_mask, self.dropout, counter_attention_mask)
         output_v1 = output_v1.transpose(1, 2).contiguous().view(batch_size, -1, self.d_model)
         output_v2 = output_v2.transpose(1, 2).contiguous().view(batch_size, -1, self.d_model)
 
         return output_v1, output_v2
 
-
-# Fixed by Ringotc, greatly appreciated.
-# 这一步是将矛盾地方的注意力权重调到最低
 def contradictory_attention(query, key, value1, value2, mask=None, dropout=None, counter_attention_mask=None):
     bs, head, seqlen, d_k = query.size(0), query.size(1), query.size(2), query.size(-1)
     device = query.device
@@ -304,86 +275,6 @@ def contradictory_attention(query, key, value1, value2, mask=None, dropout=None,
     output_v2 = torch.matmul(p_attn, value2)
     return output_v1, output_v2, p_attn
 
-# # Original version
-# def contradictory_attention(query, key, value1, value2, mask=None, dropout=None, counter_attention_mask=None):
-#     "Compute 'Scaled Dot Product Attention'"
-#     '''
-#     query: [batch_size, head, seq_len, feature]
-#     '''
-#     bs, head, seqlen, d_k = query.size(0), query.size(1), query.size(2), query.size(-1)
-#     device = query.device
-#     scores = torch.matmul(query, key.transpose(-2, -1)) \
-#              / math.sqrt(d_k)
-
-#     if mask is not None:
-#         scores = scores.masked_fill(mask == 0, -1e32)
-#     p_attn = F.softmax(scores, dim = -1) # [batch_size, head, seq_len, seq_len]
-
-#     # Reallocate attention weights, making the positions of mistakes and guesses receive less attention weight
-#     attn_reshape = p_attn.reshape(bs*head*seqlen, -1)
-#     counter_attention_mask = counter_attention_mask.unsqueeze(1)
-#     counter_attention_mask = counter_attention_mask.expand(-1, head*seqlen, -1)
-#     counter_attention_mask = counter_attention_mask.reshape(-1, seqlen)
-
-#     # attn_reshape = attn_reshape * counter_attention_mask
-#     p_attn = torch.where((counter_attention_mask == 1), torch.zeros_like(attn_reshape), attn_reshape)
-
-#     p_attn = p_attn.reshape(bs, head, seqlen, -1)
-#     p_attn = F.softmax(p_attn, dim = -1)
-
-#     pad_zero = torch.zeros(bs, head, 1, seqlen).to(device)
-
-#     p_attn = torch.cat([pad_zero, p_attn[:, :, 1:, :]], dim=2) 
-#     if dropout is not None:
-#         p_attn = dropout(p_attn)
-
-#     output_v1 = torch.matmul(p_attn, value1)
-#     output_v2 = torch.matmul(p_attn, value2)
-#     return output_v1, output_v2, p_attn
-
-# def contradictory_attention(query, key, value1, value2, mask=None, dropout=None, counter_attention_mask=None):
-#     "Compute 'Scaled Dot Product Attention'"
-#     bs, head, seqlen, d_k = query.size(0), query.size(1), query.size(2), query.size(-1)
-#     device = query.device
-    
-#     scores = torch.matmul(query, key.transpose(-2, -1)) / math.sqrt(d_k)
-    
-#     if mask is not None:
-#         scores = scores.masked_fill(mask == 0, -1e32)
-    
-#     p_attn = F.softmax(scores, dim=-1)  # [batch_size, head, seq_len, seq_len]
-    
-#     counter_attention_mask = counter_attention_mask.unsqueeze(1)
-#     counter_attention_mask = counter_attention_mask.expand(-1, head*seqlen, -1)
-#     counter_attention_mask = counter_attention_mask.reshape(-1, seqlen)
-    
-#     attn_reshape = p_attn.reshape(bs*head*seqlen, -1)
-    
-#     masked_attn = torch.where((counter_attention_mask == 1), 
-#                              torch.zeros_like(attn_reshape), 
-#                              attn_reshape)
-    
-#     masked_attn = masked_attn.reshape(bs, head, seqlen, -1)
-    
-#     row_sums = masked_attn.sum(dim=-1, keepdim=True)
-    
-#     valid_rows = (row_sums > 0).float()
-#     safe_row_sums = row_sums + (1 - valid_rows)
-    
-#     normalized_attn = masked_attn / safe_row_sums
-    
-#     pad_zero = torch.zeros(bs, head, 1, seqlen).to(device)
-#     normalized_attn = torch.cat([pad_zero, normalized_attn[:, :, 1:, :]], dim=2)
-    
-#     if dropout is not None:
-#         normalized_attn = dropout(normalized_attn)
-    
-#     output_v1 = torch.matmul(normalized_attn, value1)
-#     output_v2 = torch.matmul(normalized_attn, value2)
-    
-#     return output_v1, output_v2, normalized_attn
-
-
 def create_mask(input, mask):
     seqlen = input.size(1)
     device = input.device
@@ -412,14 +303,12 @@ class Architecture(nn.Module):
         self.position_emb = CosinePositionalEmbedding(embedding_size=self.embedding_size, max_len=seq_len)
 
     def forward(self, q_embed_data, qa_embed_data):
-
-        # 位置编码
         q_posemb = self.position_emb(q_embed_data)
         q_embed_data = q_embed_data + q_posemb
         qa_posemb = self.position_emb(qa_embed_data)
         qa_embed_data = qa_embed_data + qa_posemb
 
-        qa_pos_embed = qa_embed_data  # 节约变量名
+        qa_pos_embed = qa_embed_data  
         q_pos_embed = q_embed_data
 
 
@@ -427,13 +316,9 @@ class Architecture(nn.Module):
         seqlen, batch_size = y.size(1), y.size(0)
         x = q_pos_embed
 
-
-        # encoder
-        # 输入Transformer Layer
         for block in self.blocks_2:
-            x = block(mask=0, query=x, key=y, values=y, apply_pos=True) # True: +FFN+残差+laynorm 非第一层与0~t-1的的q的attention, 对应图中Knowledge Retriever
-            # mask=0，不能看到当前的response, 在Knowledge Retrever的value全为0，因此，实现了第一题只有question信息，无qa信息的目的
-            # print(x[0,0,:])
+            x = block(mask=0, query=x, key=y, values=y, apply_pos=True) 
+            
         return x
 
 class TransformerLayer(nn.Module):
@@ -444,7 +329,6 @@ class TransformerLayer(nn.Module):
             This is a Basic Block of Transformer paper. It containts one Multi-head attention object. Followed by layer norm and postion wise feedforward net and dropout layer.
         """
         kq_same = kq_same == 1
-        # Multi-Head Attention Block
         self.masked_attn_head = MultiHeadAttention(
             embedding_size, d_feature, n_heads, dropout, kq_same=kq_same)
 
@@ -482,7 +366,7 @@ class TransformerLayer(nn.Module):
         if mask == 0:  # If 0, zero-padding is needed.
             # Calls block.masked_attn_head.forward() method
             query2 = self.masked_attn_head(
-                query, key, values, mask=src_mask, zero_pad=True) # 只能看到之前的信息，当前的信息也看不到，此时会把第一行score全置0，表示第一道题看不到历史的interaction信息，第一题attn之后，对应value全0
+                query, key, values, mask=src_mask, zero_pad=True) 
         else:
             # Calls block.masked_attn_head.forward() method
             query2 = self.masked_attn_head(
@@ -536,8 +420,6 @@ class MultiHeadAttention(nn.Module):
 
         bs = q.size(0)
 
-        # perform linear operation and split into h heads
-
         k = self.k_linear(k).view(bs, -1, self.h, self.d_k)
         if self.kq_same is False:
             q = self.q_linear(q).view(bs, -1, self.h, self.d_k)
@@ -545,16 +427,12 @@ class MultiHeadAttention(nn.Module):
             q = self.k_linear(q).view(bs, -1, self.h, self.d_k)
         v = self.v_linear(v).view(bs, -1, self.h, self.d_k)
 
-        # transpose to get dimensions bs * h * sl * embedding_size
-
         k = k.transpose(1, 2)
         q = q.transpose(1, 2)
         v = v.transpose(1, 2)
-        # calculate attention using function we will define next
         scores = attention(q, k, v, self.d_k,
                            mask, self.dropout, zero_pad)
 
-        # concatenate heads and put through final linear layer
         concat = scores.transpose(1, 2).contiguous()\
             .view(bs, -1, self.embedding_size)
 
@@ -567,7 +445,6 @@ def attention(q, k, v, d_k, mask, dropout, zero_pad):
     """
     This is called by Multi-head atention object to find the values.
     """
-    # d_k: 每一个头的dim
     scores = torch.matmul(q, k.transpose(-2, -1)) / \
         math.sqrt(d_k)  # BS, 8, seqlen, seqlen
     bs, head, seqlen = scores.size(0), scores.size(1), scores.size(2)
@@ -575,16 +452,11 @@ def attention(q, k, v, d_k, mask, dropout, zero_pad):
 
     scores.masked_fill_(mask == 0, -1e32)
     scores = F.softmax(scores, dim=-1)  # BS,8,seqlen,seqlen
-    # print(f"before zero pad scores: {scores.shape}")
-    # print(zero_pad)
     if zero_pad:
         pad_zero = torch.zeros(bs, head, 1, seqlen).to(device)
-        scores = torch.cat([pad_zero, scores[:, :, 1:, :]], dim=2) # 第一行score置0
-    # print(f"after zero pad scores: {scores}")
+        scores = torch.cat([pad_zero, scores[:, :, 1:, :]], dim=2) 
     scores = dropout(scores)
     output = torch.matmul(scores, v)
-    # import sys
-    # sys.exit()
     return output
 
 
@@ -611,7 +483,6 @@ class FeedForward(nn.Module):
 class LearnablePositionalEmbedding(nn.Module):
     def __init__(self, embedding_size, max_len=512):
         super().__init__()
-        # Compute the positional encodings once in log space.
         pe = 0.1 * torch.randn(max_len, embedding_size)
         pe = pe.unsqueeze(0)
         self.weight = nn.Parameter(pe, requires_grad=True)
@@ -623,7 +494,6 @@ class LearnablePositionalEmbedding(nn.Module):
 class CosinePositionalEmbedding(nn.Module):
     def __init__(self, embedding_size, max_len=512):
         super().__init__()
-        # Compute the positional encodings once in log space.
         pe = 0.1 * torch.randn(max_len, embedding_size)
         position = torch.arange(0, max_len).unsqueeze(1).float()
         div_term = torch.exp(torch.arange(0, embedding_size, 2).float() *

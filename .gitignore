@@ -2,3 +2,4 @@
 saved_model/
 **/__pycache__
 PAKT.pdf
+models/pakt_copy.py
