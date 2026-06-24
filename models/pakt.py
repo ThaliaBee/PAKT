@@ -1,5 +1,3 @@
-# 将第一层transformer同样参数，第二层三种参数
-
 import torch
 from torch import nn
 from torch.nn.init import xavier_uniform_
